@@ -1,13 +1,14 @@
 use crate::netlink::{Netlink, NetlinkError, Qdisc};
 use crate::time::Time;
 use crate::util::{MutexExt, RwLockExt};
-use crate::{Config, ReflectorStats};
+use crate::{Config, ReflectorStats, SHUTDOWN};
 use log::{debug, info, warn};
 use rustix::thread::ClockId;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::net::IpAddr;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::sleep;
@@ -55,6 +56,21 @@ fn get_interface_stats(
     Ok((rx_bytes.into(), tx_bytes.into()))
 }
 
+fn sleep_or_shutdown(duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    let step = Duration::from_millis(100);
+    loop {
+        if SHUTDOWN.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        sleep((deadline - now).min(step));
+    }
+}
+
 #[derive(Clone, Debug)]
 struct State {
     current_bytes: i128,
@@ -70,6 +86,7 @@ struct State {
     cooldown_until: Option<Instant>,
     congestion_ceiling: f64,
     status: String,
+    needs_qdisc_refresh: bool,
 }
 
 impl State {
@@ -88,6 +105,7 @@ impl State {
             cooldown_until: None,
             congestion_ceiling: 0.0,
             status: "INIT".to_string(),
+            needs_qdisc_refresh: false,
         }
     }
 }
@@ -104,7 +122,6 @@ pub struct Ratecontroller {
     up_direction: StatsDirection,
     last_reselect_time: Instant,
     is_offline: bool,
-    needs_qdisc_refresh: bool,
 }
 
 impl Ratecontroller {
@@ -130,6 +147,7 @@ impl Ratecontroller {
 
         if !state.deltas.is_empty() {
             state.next_rate = state.current_rate;
+            state.status = "HOLD".to_string();
 
             state.delta_stat = if state.deltas.len() >= 3 {
                 state.deltas[2]
@@ -277,55 +295,56 @@ impl Ratecontroller {
             up_direction,
             last_reselect_time: Instant::now() - Duration::from_secs(60),
             is_offline: false,
-            needs_qdisc_refresh: false,
         })
     }
 
-    /// Re-resolve qdisc handles for both interfaces and re-apply current rates
+    /// Re-resolve the qdisc handle for a single direction and re-apply its current rate
     /// so recreated interfaces (such as ifb4*) stay synchronized with daemon state.
-    fn refresh_qdiscs(&mut self) -> bool {
-        let mut all_ok = true;
-
-        for (name, ifname, state) in [
-            (
+    fn refresh_qdisc(&mut self, direction: Direction) -> bool {
+        let (name, ifname, state) = match direction {
+            Direction::Down => (
                 "download",
                 self.config.download_interface.as_str(),
                 &mut self.state_dl,
             ),
-            (
+            Direction::Up => (
                 "upload",
                 self.config.upload_interface.as_str(),
                 &mut self.state_ul,
             ),
-        ] {
-            match Netlink::qdisc_from_ifname(ifname) {
-                Ok(new_qdisc) => {
-                    if new_qdisc.ifindex != state.qdisc.ifindex
-                        || new_qdisc.parent != state.qdisc.parent
-                    {
-                        info!(
-                            "Rebound {} qdisc on {} (ifindex {} -> {})",
-                            name, ifname, state.qdisc.ifindex, new_qdisc.ifindex
-                        );
+        };
+
+        match Netlink::qdisc_from_ifname(ifname) {
+            Ok(new_qdisc) => {
+                if new_qdisc.ifindex != state.qdisc.ifindex
+                    || new_qdisc.parent != state.qdisc.parent
+                {
+                    info!(
+                        "Rebound {} qdisc on {} (ifindex {} -> {})",
+                        name, ifname, state.qdisc.ifindex, new_qdisc.ifindex
+                    );
+                }
+                state.qdisc = new_qdisc;
+                let rate = state.current_rate.round() as u64;
+                match Netlink::set_qdisc_rate(state.qdisc, rate) {
+                    Ok(()) => {
+                        state.needs_qdisc_refresh = false;
+                        true
                     }
-                    state.qdisc = new_qdisc;
-                    let rate = state.current_rate.round() as u64;
-                    if let Err(e) = Netlink::set_qdisc_rate(state.qdisc, rate) {
+                    Err(e) => {
                         warn!(
                             "Failed to reapply {} rate ({} kbit/s) after qdisc refresh: {}",
                             name, rate, e
                         );
-                        all_ok = false;
+                        false
                     }
                 }
-                Err(e) => {
-                    warn!("Failed to refresh {} qdisc on {}: {}", name, ifname, e);
-                    all_ok = false;
-                }
+            }
+            Err(e) => {
+                warn!("Failed to refresh {} qdisc on {}: {}", name, ifname, e);
+                false
             }
         }
-
-        all_ok
     }
 
     /// Push `next_rate` to the qdiscs where it differs from `current_rate`.
@@ -343,7 +362,7 @@ impl Ratecontroller {
                 &mut self.state_ul,
             ),
         ] {
-            if state.next_rate == state.current_rate {
+            if state.needs_qdisc_refresh || state.next_rate == state.current_rate {
                 continue;
             }
             let target_rate = state.next_rate as u64;
@@ -362,16 +381,22 @@ impl Ratecontroller {
                         state.qdisc = new_qdisc;
                         match Netlink::set_qdisc_rate(state.qdisc, target_rate) {
                             Ok(()) => state.current_rate = state.next_rate,
-                            Err(e) => warn!(
-                                "Failed to set {} rate to {} kbit/s after qdisc refresh: {}",
-                                name, state.next_rate, e
-                            ),
+                            Err(e) => {
+                                state.needs_qdisc_refresh = true;
+                                warn!(
+                                    "Failed to set {} rate to {} kbit/s after qdisc refresh: {}",
+                                    name, state.next_rate, e
+                                );
+                            }
                         }
                     }
-                    Err(e) => warn!(
-                        "Failed to set {} rate to {} kbit/s: {} (qdisc lookup failed: {})",
-                        name, state.next_rate, initial_err, e
-                    ),
+                    Err(e) => {
+                        state.needs_qdisc_refresh = true;
+                        warn!(
+                            "Failed to set {} rate to {} kbit/s: {} (qdisc lookup failed: {})",
+                            name, state.next_rate, initial_err, e
+                        );
+                    }
                 },
             }
         }
@@ -425,10 +450,12 @@ impl Ratecontroller {
         }
 
         loop {
-            sleep(sleep_time);
+            if sleep_or_shutdown(sleep_time) {
+                break Ok(());
+            }
             let now_t = Instant::now();
 
-            if now_t.duration_since(lastchg_t).as_secs_f64() > self.config.min_change_interval {
+            if now_t.duration_since(lastchg_t).as_secs_f64() >= self.config.min_change_interval {
                 // if it's been long enough, and the stats indicate needing to change speeds
                 // change speeds here
 
@@ -438,26 +465,43 @@ impl Ratecontroller {
                     Ok(stats) => stats,
                     Err(e) => {
                         warn!("Interface stats could not be read ({}), skipping this cycle", e);
-                        self.needs_qdisc_refresh = true;
+                        self.state_dl.needs_qdisc_refresh = true;
+                        self.state_ul.needs_qdisc_refresh = true;
                         continue;
                     }
                 };
 
-                if rx < self.state_dl.previous_bytes || tx < self.state_ul.previous_bytes {
-                    info!("Interface byte counter reset detected, refreshing qdisc handles");
-                    self.needs_qdisc_refresh = true;
+                if rx < self.state_dl.previous_bytes {
+                    info!("Download interface byte counter reset detected, refreshing qdisc handle");
+                    self.state_dl.needs_qdisc_refresh = true;
+                }
+                if tx < self.state_ul.previous_bytes {
+                    info!("Upload interface byte counter reset detected, refreshing qdisc handle");
+                    self.state_ul.needs_qdisc_refresh = true;
                 }
 
-                if self.needs_qdisc_refresh {
+                let mut dl_skip_calc = false;
+                if self.state_dl.needs_qdisc_refresh {
+                    self.refresh_qdisc(Direction::Down);
                     self.state_dl.previous_bytes = rx;
                     self.state_dl.prev_t = now_t;
+                    self.state_dl.next_rate = self.state_dl.current_rate;
+                    self.state_dl.utilisation = 0.0;
+                    self.state_dl.load = 0.0;
+                    self.state_dl.status = "HOLD".to_string();
+                    dl_skip_calc = true;
+                }
+
+                let mut ul_skip_calc = false;
+                if self.state_ul.needs_qdisc_refresh {
+                    self.refresh_qdisc(Direction::Up);
                     self.state_ul.previous_bytes = tx;
                     self.state_ul.prev_t = now_t;
-                    if self.refresh_qdiscs() {
-                        self.needs_qdisc_refresh = false;
-                    }
-                    lastchg_t = now_t;
-                    continue;
+                    self.state_ul.next_rate = self.state_ul.current_rate;
+                    self.state_ul.utilisation = 0.0;
+                    self.state_ul.load = 0.0;
+                    self.state_ul.status = "HOLD".to_string();
+                    ul_skip_calc = true;
                 }
 
                 self.state_dl.current_bytes = rx;
@@ -497,15 +541,17 @@ impl Ratecontroller {
                     self.is_offline = false;
                 }
 
-                self.calculate_rate(Direction::Down)?;
-                self.calculate_rate(Direction::Up)?;
+                if !dl_skip_calc {
+                    self.calculate_rate(Direction::Down)?;
+                }
+                if !ul_skip_calc {
+                    self.calculate_rate(Direction::Up)?;
+                }
 
                 let reflectors = self.reflectors_lock.read_anyhow()?;
                 let targets: Vec<String> = reflectors.iter().map(|ip| ip.to_string()).collect();
                 let target_str = targets.join(", ");
                 drop(reflectors);
-
-                use std::io::Write;
 
                 let dl_cooldown_left = match self.state_dl.cooldown_until {
                     Some(time) if time > now_t => (time - now_t).as_secs_f64(),
@@ -604,7 +650,6 @@ impl Ratecontroller {
 
                 lastchg_t = now_t;
             }
-
         }
     }
 }

@@ -17,12 +17,11 @@ use env_logger::{Builder, Env, Target};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
-use std::sync::mpsc::channel;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::sleep;
-use std::time::Duration;
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{process, thread};
 
 use crate::config::{Config, MeasurementType};
@@ -36,7 +35,56 @@ use crate::reflector_selector::ReflectorSelector;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-extern "C" fn signal_handler(_: libc::c_int) { SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed); }
+extern "C" fn signal_handler(_: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+fn sleep_interruptible(duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    let step = Duration::from_millis(100);
+    loop {
+        if SHUTDOWN.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        sleep((deadline - now).min(step));
+    }
+}
+
+fn restore_qdisc_rates(config: &Config) {
+    for (name, ifname, base_rate) in [
+        (
+            "down_qdisc",
+            config.download_interface.as_str(),
+            config.download_base_kbits as u64,
+        ),
+        (
+            "up_qdisc",
+            config.upload_interface.as_str(),
+            config.upload_base_kbits as u64,
+        ),
+    ] {
+        match Netlink::qdisc_from_ifname(ifname) {
+            Ok(qdisc) => {
+                if let Err(e) = Netlink::set_qdisc_rate(qdisc, base_rate) {
+                    error!("Failed to restore {}: {}", name, e);
+                }
+            }
+            Err(NetlinkError::InterfaceNotFound(_) | NetlinkError::NoQdiscFound(_)) => {
+                info!(
+                    "Skipping restore of {}: interface or CAKE qdisc is no longer present",
+                    name
+                );
+            }
+            Err(e) => {
+                error!("Failed to look up {} for restore: {}", name, e);
+            }
+        }
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let config = Config::new()?;
@@ -153,7 +201,11 @@ fn main() -> anyhow::Result<()> {
         "Sleeping for {} to give the shaper a chance to get in control if there's bloat",
         settle_sleep_time.as_secs_f64()
     );
-    sleep(settle_sleep_time);
+    if sleep_interruptible(settle_sleep_time) {
+        info!("Graceful shutdown initiated...");
+        restore_qdisc_rates(&config);
+        return Ok(());
+    }
 
     let (error_tx, error_rx) = channel::<anyhow::Error>();
 
@@ -215,7 +267,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Sleep 10 seconds before we start adjusting speeds
-    sleep(Duration::new(10, 0));
+    if sleep_interruptible(Duration::new(10, 0)) {
+        info!("Graceful shutdown initiated...");
+        restore_qdisc_rates(&config);
+        return Ok(());
+    }
 
     let dl_direction = if config.download_interface.starts_with("ifb")
         || config.download_interface.starts_with("veth")
@@ -253,7 +309,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     let err_tx = error_tx.clone();
-    thread::Builder::new()
+    let ratecontroller_handle = thread::Builder::new()
         .name("ratecontroller".to_string())
         .spawn(move || {
             if let Err(e) = ratecontroller.run() {
@@ -274,7 +330,7 @@ fn main() -> anyhow::Result<()> {
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
-                if SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                if SHUTDOWN.load(Ordering::Relaxed) {
                     break;
                 }
             }
@@ -282,36 +338,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    SHUTDOWN.store(true, Ordering::Relaxed);
     info!("Graceful shutdown initiated...");
-    for (name, ifname, base_rate) in [
-        (
-            "down_qdisc",
-            config.download_interface.as_str(),
-            config.download_base_kbits as u64,
-        ),
-        (
-            "up_qdisc",
-            config.upload_interface.as_str(),
-            config.upload_base_kbits as u64,
-        ),
-    ] {
-        match Netlink::qdisc_from_ifname(ifname) {
-            Ok(qdisc) => {
-                if let Err(e) = Netlink::set_qdisc_rate(qdisc, base_rate) {
-                    error!("Failed to restore {}: {}", name, e);
-                }
-            }
-            Err(NetlinkError::InterfaceNotFound(_) | NetlinkError::NoQdiscFound(_)) => {
-                info!(
-                    "Skipping restore of {}: interface or CAKE qdisc is no longer present",
-                    name
-                );
-            }
-            Err(e) => {
-                error!("Failed to look up {} for restore: {}", name, e);
-            }
-        }
-    }
+    let _ = ratecontroller_handle.join();
+    restore_qdisc_rates(&config);
 
     if let Some(e) = thread_err {
         return Err(e);
