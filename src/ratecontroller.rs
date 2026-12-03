@@ -104,6 +104,7 @@ pub struct Ratecontroller {
     up_direction: StatsDirection,
     last_reselect_time: Instant,
     is_offline: bool,
+    needs_qdisc_refresh: bool,
 }
 
 impl Ratecontroller {
@@ -125,7 +126,7 @@ impl Ratecontroller {
         };
 
         let now_t = Instant::now();
-        let dur = now_t.duration_since(state.prev_t);
+        let dur_secs = now_t.duration_since(state.prev_t).as_secs_f64();
 
         if !state.deltas.is_empty() {
             state.next_rate = state.current_rate;
@@ -141,10 +142,9 @@ impl Ratecontroller {
                 direction, state.deltas, state.delta_stat
             );
 
-            if state.delta_stat > 0.0 {
-                state.utilisation = BYTES_TO_KBITS
-                    * (state.current_bytes as f64 - state.previous_bytes as f64)
-                    / dur.as_secs_f64();
+            let delta_bytes = state.current_bytes - state.previous_bytes;
+            if state.delta_stat > 0.0 && delta_bytes >= 0 && dur_secs > 0.0 {
+                state.utilisation = BYTES_TO_KBITS * (delta_bytes as f64) / dur_secs;
                 state.load = state.utilisation / state.current_rate;
 
                 debug!(
@@ -277,19 +277,102 @@ impl Ratecontroller {
             up_direction,
             last_reselect_time: Instant::now() - Duration::from_secs(60),
             is_offline: false,
+            needs_qdisc_refresh: false,
         })
     }
 
+    /// Re-resolve qdisc handles for both interfaces and re-apply current rates
+    /// so recreated interfaces (such as ifb4*) stay synchronized with daemon state.
+    fn refresh_qdiscs(&mut self) -> bool {
+        let mut all_ok = true;
+
+        for (name, ifname, state) in [
+            (
+                "download",
+                self.config.download_interface.as_str(),
+                &mut self.state_dl,
+            ),
+            (
+                "upload",
+                self.config.upload_interface.as_str(),
+                &mut self.state_ul,
+            ),
+        ] {
+            match Netlink::qdisc_from_ifname(ifname) {
+                Ok(new_qdisc) => {
+                    if new_qdisc.ifindex != state.qdisc.ifindex
+                        || new_qdisc.parent != state.qdisc.parent
+                    {
+                        info!(
+                            "Rebound {} qdisc on {} (ifindex {} -> {})",
+                            name, ifname, state.qdisc.ifindex, new_qdisc.ifindex
+                        );
+                    }
+                    state.qdisc = new_qdisc;
+                    let rate = state.current_rate.round() as u64;
+                    if let Err(e) = Netlink::set_qdisc_rate(state.qdisc, rate) {
+                        warn!(
+                            "Failed to reapply {} rate ({} kbit/s) after qdisc refresh: {}",
+                            name, rate, e
+                        );
+                        all_ok = false;
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to refresh {} qdisc on {}: {}", name, ifname, e);
+                    all_ok = false;
+                }
+            }
+        }
+
+        all_ok
+    }
+
     /// Push `next_rate` to the qdiscs where it differs from `current_rate`.
-    /// Netlink failures are logged and retried on the next cycle instead of being fatal.
+    /// On Netlink failure, attempt to re-resolve the qdisc by interface name before retrying.
     fn apply_rates(&mut self) {
-        for (name, state) in [("download", &mut self.state_dl), ("upload", &mut self.state_ul)] {
+        for (name, ifname, state) in [
+            (
+                "download",
+                self.config.download_interface.as_str(),
+                &mut self.state_dl,
+            ),
+            (
+                "upload",
+                self.config.upload_interface.as_str(),
+                &mut self.state_ul,
+            ),
+        ] {
             if state.next_rate == state.current_rate {
                 continue;
             }
-            match Netlink::set_qdisc_rate(state.qdisc, state.next_rate as u64) {
+            let target_rate = state.next_rate as u64;
+            match Netlink::set_qdisc_rate(state.qdisc, target_rate) {
                 Ok(()) => state.current_rate = state.next_rate,
-                Err(e) => warn!("Failed to set {} rate to {} kbit/s: {}", name, state.next_rate, e),
+                Err(initial_err) => match Netlink::qdisc_from_ifname(ifname) {
+                    Ok(new_qdisc) => {
+                        if new_qdisc.ifindex != state.qdisc.ifindex
+                            || new_qdisc.parent != state.qdisc.parent
+                        {
+                            info!(
+                                "Rebound {} qdisc on {} (ifindex {} -> {})",
+                                name, ifname, state.qdisc.ifindex, new_qdisc.ifindex
+                            );
+                        }
+                        state.qdisc = new_qdisc;
+                        match Netlink::set_qdisc_rate(state.qdisc, target_rate) {
+                            Ok(()) => state.current_rate = state.next_rate,
+                            Err(e) => warn!(
+                                "Failed to set {} rate to {} kbit/s after qdisc refresh: {}",
+                                name, state.next_rate, e
+                            ),
+                        }
+                    }
+                    Err(e) => warn!(
+                        "Failed to set {} rate to {} kbit/s: {} (qdisc lookup failed: {})",
+                        name, state.next_rate, initial_err, e
+                    ),
+                },
             }
         }
     }
@@ -351,16 +434,34 @@ impl Ratecontroller {
 
                 // The interface can briefly disappear (PPPoE reconnect, ifb recreation);
                 // that is not a reason to terminate the daemon.
-                match get_interface_stats(&self.config, self.down_direction, self.up_direction) {
-                    Ok((rx, tx)) => {
-                        self.state_dl.current_bytes = rx;
-                        self.state_ul.current_bytes = tx;
-                    }
+                let (rx, tx) = match get_interface_stats(&self.config, self.down_direction, self.up_direction) {
+                    Ok(stats) => stats,
                     Err(e) => {
                         warn!("Interface stats could not be read ({}), skipping this cycle", e);
+                        self.needs_qdisc_refresh = true;
                         continue;
                     }
+                };
+
+                if rx < self.state_dl.previous_bytes || tx < self.state_ul.previous_bytes {
+                    info!("Interface byte counter reset detected, refreshing qdisc handles");
+                    self.needs_qdisc_refresh = true;
                 }
+
+                if self.needs_qdisc_refresh {
+                    self.state_dl.previous_bytes = rx;
+                    self.state_dl.prev_t = now_t;
+                    self.state_ul.previous_bytes = tx;
+                    self.state_ul.prev_t = now_t;
+                    if self.refresh_qdiscs() {
+                        self.needs_qdisc_refresh = false;
+                    }
+                    lastchg_t = now_t;
+                    continue;
+                }
+
+                self.state_dl.current_bytes = rx;
+                self.state_ul.current_bytes = tx;
 
                 self.update_deltas()?;
 
@@ -380,6 +481,10 @@ impl Ratecontroller {
                         warn!("No reflector data available, dropping to minimum rates");
                         self.is_offline = true;
                     }
+                    self.state_dl.previous_bytes = rx;
+                    self.state_dl.prev_t = now_t;
+                    self.state_ul.previous_bytes = tx;
+                    self.state_ul.prev_t = now_t;
                     // No-op once the rates are applied; retried every cycle if netlink failed
                     self.state_dl.next_rate = self.config.download_min_kbits;
                     self.state_ul.next_rate = self.config.upload_min_kbits;

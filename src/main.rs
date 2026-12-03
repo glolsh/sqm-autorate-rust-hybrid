@@ -26,7 +26,7 @@ use std::time::Instant;
 use std::{process, thread};
 
 use crate::config::{Config, MeasurementType};
-use crate::netlink::Netlink;
+use crate::netlink::{Netlink, NetlinkError};
 use crate::pinger::{PingListener, PingSender, ReflectorState};
 use crate::pinger_icmp::{PingerICMPEchoListener, PingerICMPEchoSender};
 use crate::pinger_icmp_ts::{PingerICMPTimestampListener, PingerICMPTimestampSender};
@@ -283,8 +283,35 @@ fn main() -> anyhow::Result<()> {
     }
 
     info!("Graceful shutdown initiated...");
-    Netlink::set_qdisc_rate(down_qdisc, config.download_base_kbits as u64).unwrap_or_else(|e| error!("Failed to restore down_qdisc: {}", e));
-    Netlink::set_qdisc_rate(up_qdisc, config.upload_base_kbits as u64).unwrap_or_else(|e| error!("Failed to restore up_qdisc: {}", e));
+    for (name, ifname, base_rate) in [
+        (
+            "down_qdisc",
+            config.download_interface.as_str(),
+            config.download_base_kbits as u64,
+        ),
+        (
+            "up_qdisc",
+            config.upload_interface.as_str(),
+            config.upload_base_kbits as u64,
+        ),
+    ] {
+        match Netlink::qdisc_from_ifname(ifname) {
+            Ok(qdisc) => {
+                if let Err(e) = Netlink::set_qdisc_rate(qdisc, base_rate) {
+                    error!("Failed to restore {}: {}", name, e);
+                }
+            }
+            Err(NetlinkError::InterfaceNotFound(_) | NetlinkError::NoQdiscFound(_)) => {
+                info!(
+                    "Skipping restore of {}: interface or CAKE qdisc is no longer present",
+                    name
+                );
+            }
+            Err(e) => {
+                error!("Failed to look up {} for restore: {}", name, e);
+            }
+        }
+    }
 
     if let Some(e) = thread_err {
         return Err(e);
